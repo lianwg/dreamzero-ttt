@@ -25,6 +25,12 @@ import math
 import torch.distributed as dist
 import os
 
+from groot.vla.model.dreamzero.modules.ttt_memory import (
+    build_ttt_attention_context,
+    is_ttt_memory_state,
+    update_ttt_memory_state,
+)
+
 ENABLE_TENSORRT = os.getenv("ENABLE_TENSORRT", "False").lower() == "true"
 
 
@@ -221,6 +227,10 @@ class CausalWanSelfAttention(nn.Module):
         self.norm_k = WanRMSNorm(dim, eps=eps) if qk_norm else nn.Identity()
         self.attn = AttentionModule(num_heads=self.num_heads, head_dim=self.head_dim)
         self.causal_attn = AttentionModule(num_heads=self.num_heads, head_dim=self.head_dim, causal=True)
+        # TTT memory (optional; enabled from WANPolicyHead / USE_TTT_MEMORY env)
+        self.use_ttt_memory = False
+        self.ttt_lr = 0.05
+        self.ttt_num_memory_tokens = 16
 
     def _visualize_attention_mask(self, total_len, first_image_len, image_blocks_len, 
                                    action_len, state_len, num_image_blocks, 
@@ -1058,33 +1068,54 @@ class CausalWanSelfAttention(nn.Module):
             assert roped_key.shape[1] == num_new_tokens
             assert v.shape[1] == num_new_tokens
 
-            # If we are using local attention and the current KV cache size is larger
-            # than the local attention size, we need to truncate the KV cache
-
-            updated_kv_cache = kv_cache
-            updated_k = updated_kv_cache[0]
-            updated_v = updated_kv_cache[1]
-            # Assign new keys/values directly up to current_end
-            new_k = torch.cat([updated_k, roped_key], dim=1)
-            new_v = torch.cat([updated_v, v], dim=1)
-
-            # We may need to truncate the KV cache if it's size is larger than the max attention size.
-            new_k = new_k[:, -self.max_attention_size:]
-            new_v = new_v[:, -self.max_attention_size:]
-
-            if action_register_length is not None:
-                x = self.attn(
-                    torch.cat([roped_query, roped_action_query], dim=1),
-                    torch.cat([new_k, roped_action_key], dim=1),
-                    torch.cat([new_v, action_v], dim=1),
+            if is_ttt_memory_state(kv_cache):
+                updated_kv_cache = update_ttt_memory_state(
+                    kv_cache,
+                    roped_key,
+                    v,
+                    max_local_tokens=self.max_attention_size,
+                    learning_rate=self.ttt_lr,
                 )
+                attn_k, attn_v = build_ttt_attention_context(
+                    updated_kv_cache,
+                    roped_key,
+                    v,
+                )
+                if action_register_length is not None:
+                    x = self.attn(
+                        torch.cat([roped_query, roped_action_query], dim=1),
+                        torch.cat([attn_k, roped_action_key], dim=1),
+                        torch.cat([attn_v, action_v], dim=1),
+                    )
+                else:
+                    x = self.attn(
+                        roped_query,
+                        attn_k,
+                        attn_v,
+                    )
             else:
-                x = self.attn(
-                    roped_query,
-                    new_k,
-                    new_v,
-                )
-            updated_kv_cache = torch.stack([new_k, new_v], dim=0)
+                # Standard growing KV cache (truncated to max_attention_size).
+                updated_kv_cache = kv_cache
+                updated_k = updated_kv_cache[0]
+                updated_v = updated_kv_cache[1]
+                new_k = torch.cat([updated_k, roped_key], dim=1)
+                new_v = torch.cat([updated_v, v], dim=1)
+                new_k = new_k[:, -self.max_attention_size:]
+                new_v = new_v[:, -self.max_attention_size:]
+
+                if action_register_length is not None:
+                    x = self.attn(
+                        torch.cat([roped_query, roped_action_query], dim=1),
+                        torch.cat([new_k, roped_action_key], dim=1),
+                        torch.cat([new_v, action_v], dim=1),
+                    )
+                else:
+                    x = self.attn(
+                        roped_query,
+                        new_k,
+                        new_v,
+                    )
+                updated_kv_cache = torch.stack([new_k, new_v], dim=0)
 
 
         # output

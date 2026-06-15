@@ -48,9 +48,13 @@ from groot.vla.model.dreamzero.modules.flow_match_scheduler import FlowMatchSche
 from groot.vla.model.dreamzero.modules.vram_management import enable_vram_management, AutoWrappedModule, AutoWrappedLinear
 from groot.vla.model.dreamzero.modules.wan_video_text_encoder import T5RelativeEmbedding, T5LayerNorm
 from groot.vla.model.dreamzero.modules.flow_unipc_multistep_scheduler import FlowUniPCMultistepScheduler
+from groot.vla.model.dreamzero.modules.ttt_memory import (
+    TTTMemoryConfig,
+    create_ttt_memory_state,
+)
 
 
-KVCacheType: TypeAlias = torch.Tensor
+KVCacheType: TypeAlias = torch.Tensor | list
 
 @dataclass
 class WANPolicyHeadConfig(PretrainedConfig):
@@ -143,6 +147,19 @@ class WANPolicyHeadConfig(PretrainedConfig):
     use_vlln: bool = field(default=True)
     defer_lora_injection: bool = field(default=False, metadata={"help": "Defer LoRA injection until after loading pretrained weights."})
 
+    use_ttt_memory: bool = field(
+        default=False,
+        metadata={"help": "Use TTT memory instead of growing KV cache during closed-loop inference."},
+    )
+    ttt_learning_rate: float = field(
+        default=0.05,
+        metadata={"help": "TTT inner-loop learning rate for fast weight updates."},
+    )
+    ttt_num_memory_tokens: int = field(
+        default=16,
+        metadata={"help": "Number of fixed memory tokens generated from TTT fast weights."},
+    )
+
     vl_self_attention_cfg: dict = field(default=None)
     text_encoder_cfg: dict = field(default=None)
     image_encoder_cfg: dict = field(default=None)
@@ -205,6 +222,19 @@ class WANPolicyHead(ActionHead):
         
         self._device = "cuda"
         self.dynamic_cache_schedule = os.getenv("DYNAMIC_CACHE_SCHEDULE", "False").lower() == "true"
+        self.use_ttt_memory = config.use_ttt_memory or os.getenv("USE_TTT_MEMORY", "0").lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        self.ttt_learning_rate = config.ttt_learning_rate
+        self.ttt_num_memory_tokens = config.ttt_num_memory_tokens
+        if self.use_ttt_memory:
+            logger.info(
+                "TTT memory enabled (lr=%s, num_memory_tokens=%s)",
+                self.ttt_learning_rate,
+                self.ttt_num_memory_tokens,
+            )
 
 
         num_dit_steps = 8
@@ -235,6 +265,7 @@ class WANPolicyHead(ActionHead):
         self.cpu_offload = False
 
         self.model = instantiate(config.diffusion_model_cfg)
+        self._configure_ttt_memory()
         self.action_dim = config.action_dim
         self.action_horizon = config.action_horizon
         self.num_inference_timesteps = config.num_inference_timesteps
@@ -481,6 +512,15 @@ class WANPolicyHead(ActionHead):
         # fresh the cuda cache
         torch.cuda.empty_cache()
 
+    def _configure_ttt_memory(self) -> None:
+        if not self.use_ttt_memory:
+            return
+        for block in self.model.blocks:
+            self_attn = block.self_attn
+            self_attn.use_ttt_memory = True
+            self_attn.ttt_lr = self.ttt_learning_rate
+            self_attn.ttt_num_memory_tokens = self.ttt_num_memory_tokens
+
     def _create_kv_caches(
         self,
         batch_size: int,
@@ -496,13 +536,39 @@ class WANPolicyHead(ActionHead):
         head_dim = self.model.dim // num_heads
         kv_cache1: KVCacheType = []
         kv_cache_neg: KVCacheType = []
+        ttt_config = TTTMemoryConfig(
+            num_memory_tokens=self.ttt_num_memory_tokens,
+            learning_rate=self.ttt_learning_rate,
+        )
         for _ in range(self.model.num_layers):
-            kv_cache1.append(
-                torch.zeros([2, batch_size, 0, num_heads, head_dim], dtype=dtype, device=device),
-            )
-            kv_cache_neg.append(
-                torch.zeros([2, batch_size, 0, num_heads, head_dim], dtype=dtype, device=device),
-            )
+            if self.use_ttt_memory:
+                kv_cache1.append(
+                    create_ttt_memory_state(
+                        batch_size=batch_size,
+                        num_heads=num_heads,
+                        head_dim=head_dim,
+                        device=device,
+                        dtype=dtype,
+                        config=ttt_config,
+                    )
+                )
+                kv_cache_neg.append(
+                    create_ttt_memory_state(
+                        batch_size=batch_size,
+                        num_heads=num_heads,
+                        head_dim=head_dim,
+                        device=device,
+                        dtype=dtype,
+                        config=ttt_config,
+                    )
+                )
+            else:
+                kv_cache1.append(
+                    torch.zeros([2, batch_size, 0, num_heads, head_dim], dtype=dtype, device=device),
+                )
+                kv_cache_neg.append(
+                    torch.zeros([2, batch_size, 0, num_heads, head_dim], dtype=dtype, device=device),
+                )
 
         return kv_cache1, kv_cache_neg
 
